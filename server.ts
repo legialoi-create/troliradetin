@@ -23,6 +23,8 @@ import {
   getActiveCandidateModels,
   startAutomaticModelRefreshScheduler,
   getModelResolverStatus,
+  isPaidOnlyModelError,
+  excludePaidOrBlockedModel,
 } from "./src/server/modelResolver";
 
 dotenv.config();
@@ -168,9 +170,22 @@ async function executeGeminiJsonWithRetry<T = any>(
         } catch (err: any) {
           lastError = err;
           const msg = err?.message || String(err);
-          if (msg.includes("404") || msg.includes("NOT_FOUND")) {
-            sawNotFound = true;
+          const isPaidError = isPaidOnlyModelError(msg);
+          const isNotFound = msg.includes("404") || msg.includes("NOT_FOUND");
+
+          if (isPaidError) {
+            excludePaidOrBlockedModel(model, "paid-only/billing required");
+            console.log(`[Gemini] Model "${model}" yêu cầu trả phí, tự động loại bỏ và chuyển sang bản miễn phí tiếp theo...`);
+            break;
           }
+
+          if (isNotFound) {
+            sawNotFound = true;
+            excludePaidOrBlockedModel(model, "404 not found");
+            console.log(`[Gemini] Model "${model}" không còn khả dụng (404), chuyển sang model tiếp theo...`);
+            break;
+          }
+
           const isTransient =
             msg.includes("503") ||
             msg.includes("UNAVAILABLE") ||
