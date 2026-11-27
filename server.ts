@@ -19,6 +19,11 @@ import {
   classifyTestCategory,
   hasGppCompiler,
 } from "./src/server/cppRunner";
+import {
+  getActiveCandidateModels,
+  startAutomaticModelRefreshScheduler,
+  getModelResolverStatus,
+} from "./src/server/modelResolver";
 
 dotenv.config();
 
@@ -44,12 +49,8 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Candidate models for automatic fallback when one experiences 503 high demand or token limits
-const CANDIDATE_MODELS = [
-  "gemini-3.8-flash",
-  "gemini-flash-latest",
-  "gemini-3.1-flash-lite",
-];
+// Candidate models are resolved automatically every 5 days via src/server/modelResolver.ts
+// Default fallback order: gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.7-flash -> gemini-3.1-flash-lite
 
 // Lazy initialize Gemini client
 function getGeminiClient(): GoogleGenAI {
@@ -130,7 +131,8 @@ export function safeParseOrRepairJson<T = any>(rawText: string): T {
   }
 }
 
-// Resilient API runner that handles 503 (high demand), 429, and JSON parsing errors with retries and model fallback
+// Resilient API runner that automatically discovers the latest Gemini models every 5 days
+// and handles 503 (high demand), 429, 404 (deprecated model), and JSON parsing errors with retries & fallback
 async function executeGeminiJsonWithRetry<T = any>(
   prompt: string,
   config: any,
@@ -138,52 +140,75 @@ async function executeGeminiJsonWithRetry<T = any>(
 ): Promise<{ data: T; modelUsed: string; rawText: string }> {
   const ai = getGeminiClient();
   let lastError: any = null;
+  let sawNotFound = false;
 
-  for (const model of CANDIDATE_MODELS) {
-    for (let attempt = 1; attempt <= maxRetriesPerModel; attempt++) {
-      try {
-        console.log(`[Gemini] Generating with model "${model}" (trial ${attempt}/${maxRetriesPerModel})...`);
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config,
-        });
+  const tryModels = async (models: string[], alreadyTried: Set<string>) => {
+    for (const model of models) {
+      if (alreadyTried.has(model)) continue;
+      alreadyTried.add(model);
 
-        const rawText = response?.text || "";
-        if (!rawText) {
-          throw new Error("Phản hồi từ AI bị rỗng.");
+      for (let attempt = 1; attempt <= maxRetriesPerModel; attempt++) {
+        try {
+          console.log(`[Gemini] Generating with model "${model}" (trial ${attempt}/${maxRetriesPerModel})...`);
+          const response = await ai.models.generateContent({
+            model,
+            contents: prompt,
+            config,
+          });
+
+          const rawText = response?.text || "";
+          if (!rawText) {
+            throw new Error("Phản hồi từ AI bị rỗng.");
+          }
+
+          // Validate and parse JSON immediately inside the retry loop
+          const data = safeParseOrRepairJson<T>(rawText);
+          console.log(`[Gemini] Successfully generated and parsed valid JSON with "${model}"`);
+          return { data, modelUsed: model, rawText };
+        } catch (err: any) {
+          lastError = err;
+          const msg = err?.message || String(err);
+          if (msg.includes("404") || msg.includes("NOT_FOUND")) {
+            sawNotFound = true;
+          }
+          const isTransient =
+            msg.includes("503") ||
+            msg.includes("UNAVAILABLE") ||
+            msg.includes("high demand") ||
+            msg.includes("429") ||
+            msg.includes("RESOURCE_EXHAUSTED") ||
+            msg.includes("overloaded") ||
+            msg.includes("SyntaxError") ||
+            msg.includes("Unterminated string") ||
+            msg.includes("JSON");
+
+          console.log(`[Gemini] Model "${model}" trial ${attempt} note: ${msg.slice(0, 180)}`);
+
+          if (attempt < maxRetriesPerModel && isTransient) {
+            // Short backoff before retry on same model
+            await new Promise((r) => setTimeout(r, 1000 * attempt));
+            continue;
+          }
+          // If all trials on this model failed or error is non-recoverable on this model, switch to next model
+          console.log(`[Gemini] Switching to alternate candidate model...`);
+          break;
         }
-
-        // Validate and parse JSON immediately inside the retry loop
-        const data = safeParseOrRepairJson<T>(rawText);
-        console.log(`[Gemini] Successfully generated and parsed valid JSON with "${model}"`);
-        return { data, modelUsed: model, rawText };
-      } catch (err: any) {
-        lastError = err;
-        const msg = err?.message || String(err);
-        const isTransient =
-          msg.includes("503") ||
-          msg.includes("UNAVAILABLE") ||
-          msg.includes("high demand") ||
-          msg.includes("429") ||
-          msg.includes("RESOURCE_EXHAUSTED") ||
-          msg.includes("overloaded") ||
-          msg.includes("SyntaxError") ||
-          msg.includes("Unterminated string") ||
-          msg.includes("JSON");
-
-        console.log(`[Gemini] Model "${model}" trial ${attempt} note: ${msg.slice(0, 180)}`);
-
-        if (attempt < maxRetriesPerModel && isTransient) {
-          // Short backoff before retry on same model
-          await new Promise((r) => setTimeout(r, 1000 * attempt));
-          continue;
-        }
-        // If all trials on this model failed or error is non-recoverable on this model, switch to next model
-        console.log(`[Gemini] Switching to alternate candidate model...`);
-        break;
       }
     }
+    return null;
+  };
+
+  const tried = new Set<string>();
+  const activeModels = await getActiveCandidateModels(ai, false);
+  const firstPass = await tryModels(activeModels, tried);
+  if (firstPass) return firstPass;
+
+  // Self-healing: if a cached model was retired (404/NOT_FOUND) before the 5-day TTL, force an immediate re-scan
+  if (sawNotFound) {
+    console.log(`[Gemini Auto-Discovery] Phát hiện model cũ không khả dụng, tự động quét lại phiên bản mới nhất...`);
+    const refreshedModels = await getActiveCandidateModels(ai, true);
+    const secondPass = await tryModels(refreshedModels, tried);
+    if (secondPass) return secondPass;
   }
 
   throw lastError || new Error("Mô hình AI hiện đang chịu tải cao tạm thời. Vui lòng thử lại sau giây lát.");
@@ -215,7 +240,7 @@ app.get(["/api/health", "/health"], (_req, res) => {
   res.json({
     status: "ok",
     hasApiKey: !!process.env.GEMINI_API_KEY,
-    candidateModels: CANDIDATE_MODELS,
+    ...getModelResolverStatus(),
     time: new Date().toISOString(),
   });
 });
@@ -1232,6 +1257,7 @@ async function setupVite() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+    startAutomaticModelRefreshScheduler(getGeminiClient);
   });
 }
 
